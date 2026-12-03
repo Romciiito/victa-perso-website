@@ -178,7 +178,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         to: [data.email],
         subject:
           data.locale === 'cs' ? 'Vaše zpráva dorazila' : 'We received your message',
-        html: contactConfirmationEmailHtml({ locale: data.locale, name, message }),
+        html: contactConfirmationEmailHtml({ locale: data.locale }),
       });
     } catch (err) {
       console.warn('[contact] visitor confirmation email error:', (err as Error).message);

@@ -74,33 +74,28 @@ function emailButton(opts: { href: string; label: string }): string {
     </p>`;
 }
 
-/** P1-06 — sent to the visitor after a successful /api/contact submission. */
-export function contactConfirmationEmailHtml(opts: {
-  locale: 'cs' | 'en';
-  name: string;
-  message: string;
-}): string {
-  const { locale, name, message } = opts;
-  const heading =
-    locale === 'cs'
-      ? `Díky, ${escapeHtml(name)} — zprávu máme`
-      : `Thanks, ${escapeHtml(name)} - we've got your message`;
+/**
+ * P1-06 — sent to the visitor after a successful /api/contact submission.
+ *
+ * Fixní šablona BEZ obsahu od návštěvníka: příjemce i text určuje útočník,
+ * takže odrážení jména/zprávy by z formuláře dělalo spam/phishing relay přes
+ * naši doménu. Proto se jméno ani zpráva do e-mailu nikdy nevkládají.
+ */
+export function contactConfirmationEmailHtml(opts: { locale: 'cs' | 'en' }): string {
+  const { locale } = opts;
+  const heading = locale === 'cs' ? 'Děkujeme — zprávu máme' : "Thanks — we've got your message";
   const intro =
     locale === 'cs'
-      ? 'Ozveme se do 1 pracovního dne. Pro jistotu si tu necháváme kopii toho, co jste napsali:'
-      : "We'll get back to you within 1 business day. For reference, here's a copy of what you sent:";
+      ? 'Ozveme se do 1 pracovního dne.'
+      : "We'll get back to you within 1 business day.";
   const contactLine =
     locale === 'cs'
       ? `Je to naléhavé? Napište přímo na <a href="mailto:${site.contact.email}" style="color:${EMAIL_COLOR.accent};">${site.contact.email}</a> nebo zavolejte na ${site.contact.phone}.`
       : `If it's urgent, write directly to <a href="mailto:${site.contact.email}" style="color:${EMAIL_COLOR.accent};">${site.contact.email}</a> or call ${site.contact.phone}.`;
-  const quoted = escapeHtml(message).replace(/\n/g, '<br/>');
 
   const bodyHtml = `
     <h1 style="margin:0 0 16px; font-size:20px; font-weight:600; letter-spacing:-0.01em; color:${EMAIL_COLOR.ink};">${heading}</h1>
     <p style="margin:0 0 20px; line-height:1.6; color:${EMAIL_COLOR.secondary};">${intro}</p>
-    <blockquote style="margin:0 0 20px; padding:14px 16px; border-left:3px solid ${EMAIL_COLOR.accent}; background-color:${EMAIL_COLOR.bg}; border-radius:6px; color:${EMAIL_COLOR.ink}; font-size:14px; line-height:1.6;">
-      ${quoted}
-    </blockquote>
     <p style="margin:0; line-height:1.6; color:${EMAIL_COLOR.secondary}; font-size:14px;">${contactLine}</p>
   `;
   return emailShell({ title: locale === 'cs' ? 'Vaše zpráva dorazila' : 'We received your message', locale, bodyHtml });
