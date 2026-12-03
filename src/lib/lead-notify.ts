@@ -474,28 +474,50 @@ export function suspicionReasons(n: {
 
 const DEDUPE_TTL_S = 86_400;
 
-function dedupeKey(kind: 'email' | 'phone', value: string): string {
-  return `notify:dedupe:${kind === 'phone' ? 'phone:' : ''}${createHash('sha256').update(value).digest('hex')}`;
+/**
+ * Klíč dedupe = JEDEN sha256 přes celý obsah odeslání: e-mail (trim + lowercase),
+ * telefon (jen číslice) a zpráva (trim, whitespace sloučený na jednu mezeru,
+ * lowercase), oddělené '\n'.
+ *
+ * Proč obsah a ne identita: dedupe podle samotného e-mailu/telefonu by dovolil
+ * útočníkovi, který zná cizí kontakt, ho předem odeslat a na 24 h umlčet
+ * skutečnou notifikaci oběti — a druhou, jinou zprávu téhož člověka by tiše
+ * zahodil. Obsahový klíč zachytí jen přesný opakovaný odeslaný formulář
+ * (dvojklik, retry) a nelze jím potlačit cizí lead, aniž by útočník znal
+ * přesný text zprávy.
+ */
+function dedupeKey(input: LeadNotification): string {
+  const email = input.email.trim().toLowerCase();
+  const phone = (input.phone ?? '').replace(/\D/g, '');
+  const message = (input.message ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const hash = createHash('sha256').update(`${email}\n${phone}\n${message}`).digest('hex');
+  return `notify:dedupe:${hash}`;
 }
 
 /**
- * `true` = stejný e-mail NEBO telefon už notifikaci spustil v posledních 24 h.
- * Obě klíče se zapisují vždy (žádný zkrat), aby druhý identifikátor nového
- * leadu příště zabral taky. Fail-OPEN: chyba Redisu = „není duplikát".
+ * `true` = přesně tentýž obsah už notifikaci spustil v posledních 24 h.
+ * Fail-OPEN: chyba Redisu = „není duplikát".
  */
-async function isDuplicateLead(input: LeadNotification): Promise<boolean> {
+async function isDuplicateLead(key: string): Promise<boolean> {
   try {
-    const keys = [dedupeKey('email', input.email.trim().toLowerCase())];
-    const phone = (input.phone ?? '').replace(/\D/g, '');
-    if (phone) keys.push(dedupeKey('phone', phone));
-    const results = await Promise.all(
-      keys.map((k) => redis.set(k, 1, { nx: true, ex: DEDUPE_TTL_S })),
-    );
     // SET NX vrací 'OK' při zápisu a null, když klíč už existoval.
-    return results.some((r) => r === null);
+    return (await redis.set(key, 1, { nx: true, ex: DEDUPE_TTL_S })) === null;
   } catch (err) {
     console.warn('[lead-notify] dedupe fail-open:', (err as Error).message);
     return false;
+  }
+}
+
+/**
+ * Uvolní dedupe klíč, když se lead nedoručil (výpadek kanálů, flood cap) —
+ * jinak by se opakované odeslání návštěvníka 24 h zahazovalo jako duplikát,
+ * přestože nikdo nic nedostal. Best-effort: chyba se spolkne.
+ */
+async function releaseDedupeKey(key: string): Promise<void> {
+  try {
+    await redis.del(key);
+  } catch {
+    // Nevadí: nejhůř se opakovaný pokus přeskočí jako duplikát.
   }
 }
 
@@ -691,24 +713,30 @@ export async function notifyNewLead(input: LeadNotification): Promise<number> {
     // nesmí kvůli vypnuté funkci utrácet round-trip na každé odeslání formuláře.
     if (!anyConfigured) return 0;
 
+    // Dedupe PŘED flood čítačem: duplikát tak čítač vůbec nezvýší a nemusí se
+    // dekrementovat (jednodušší a bez závodu než INCR → DECR). Jen `contact`:
+    // rezervace z Cal.com mají vlastní identitu a opakovaný e-mail je tam legitimní.
+    // Lead se neztrácí — DB i e-mail v route zůstávají, přeskočí se jen ping.
+    // Klíč se zapisuje (SET NX) PŘED odesláním, aby souběžné duplikáty nepropadly;
+    // když se lead nakonec nedoručí, klíč se uvolní (viz `releaseDedupeKey`).
+    const dedupe = input.kind === 'contact' ? dedupeKey(input) : null;
+    if (dedupe && (await isDuplicateLead(dedupe))) {
+      console.info('[lead-notify] duplicate within 24h — notification skipped');
+      return 0;
+    }
+
     // Klíč se počítá JEDNOU a drží se přes celé odeslání. Kdyby se počítal
     // znovu až po `Promise.all`, mohlo by odeslání trvající přes hranici
     // hodiny (timeout je 3 s) dekrementovat čítač NÁSLEDUJÍCÍHO okna — ten by
     // pak vznikl na −1, `EXPIRE` už by se na něj nikdy nezavolal (běží jen
     // při n === 1) a klíč by v Upstash zůstal navždy. Přesně ta porucha,
     // kterou má časový klíč vyloučit (nález N-2, 2. kolo review gate).
-    // Dedupe PŘED flood čítačem: duplikát tak čítač vůbec nezvýší a nemusí se
-    // dekrementovat (jednodušší a bez závodu než INCR → DECR). Jen `contact`:
-    // rezervace z Cal.com mají vlastní identitu a opakovaný e-mail je tam legitimní.
-    // Lead se neztrácí — DB i e-mail v route zůstávají, přeskočí se jen ping.
-    if (input.kind === 'contact' && (await isDuplicateLead(input))) {
-      console.info('[lead-notify] duplicate within 24h — notification skipped');
-      return 0;
-    }
-
     const key = floodKey();
     const flood = await floodState(key);
-    if (flood === 'suppressed') return 0;
+    if (flood === 'suppressed') {
+      if (dedupe) await releaseDedupeKey(dedupe);
+      return 0;
+    }
 
     let discordPayload: Record<string, unknown>;
     let telegramText: string;
@@ -732,6 +760,10 @@ export async function notifyNewLead(input: LeadNotification): Promise<number> {
     const results = await Promise.all([sendDiscord(discordPayload), sendTelegram(telegramText)]);
     const ok = results.filter((r) => r === 'ok').length;
     const failed = results.filter((r) => r === 'failed').length;
+
+    // Lead sám se nedoručil: žádný kanál nic neposlal, nebo šlo jen varování
+    // o stropu. Klíč se uvolní, aby opakované odeslání návštěvníka prošlo.
+    if (dedupe && (ok === 0 || flood === 'cap-reached')) await releaseDedupeKey(dedupe);
 
     // Kvótu spotřebovává jen DORUČENÁ notifikace. Bez tohohle by hodinový
     // výpadek Discordu vyčerpal strop šedesáti nedoručenými pokusy a kanál by

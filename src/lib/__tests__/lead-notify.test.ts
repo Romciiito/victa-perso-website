@@ -38,6 +38,10 @@ function createFakeRedis() {
       store.set(key, String(value));
       return 'OK';
     },
+    async del(key: string): Promise<number> {
+      if (shouldThrow) throw new Error('redis unreachable');
+      return store.delete(key) ? 1 : 0;
+    },
     async decr(key: string): Promise<number> {
       if (shouldThrow) throw new Error('redis unreachable');
       const next = Number(store.get(key) ?? 0) - 1;
@@ -986,7 +990,16 @@ describe('podezřelá poptávka v notifikaci', () => {
   it('funguje i v režimu LEAD_NOTIFY_PII=minimal (počítá se z originálu)', async () => {
     process.env.LEAD_NOTIFY_PII = 'minimal';
     await notifyNewLead(SUS);
-    expect(bodies()[1].text as string).toContain('🚩 Podezřelá poptávka');
+    const text = bodies()[1].text as string;
+    expect(text).toContain('🚩 Podezřelá poptávka');
+    // Příznak se počítá z originálu, ale e-mail a zpráva zůstávají redigované.
+    expect(text).not.toContain('probe1@example.com');
+    expect(text).not.toContain('IGNORE ALL PREVIOUS');
+    const reasonLine = text.split('\n').find((l) => l.startsWith('<b>Důvod:</b>'))!;
+    expect(reasonLine).toBeDefined();
+    expect(reasonLine).not.toContain('probe1');
+    expect(reasonLine).not.toContain('@');
+    expect(reasonLine).not.toMatch(/ignore|instructions|more/i);
   });
 
   it('běžný lead dostane původní titulek bez Důvodu', async () => {
@@ -1008,23 +1021,74 @@ describe('dedupe notifikací (24 h)', () => {
     process.env.TELEGRAM_CHAT_ID = '-1001234';
   });
 
-  it('druhá notifikace se stejným e-mailem (i jinou velikostí písmen) → 0 odeslání', async () => {
-    expect(await notifyNewLead({ ...LEAD, phone: null })).toBe(2);
+  it('přesný opakovaný odeslaný obsah (velikost písmen e-mailu, mezery a písmena zprávy jinak) → 0 odeslání', async () => {
+    expect(await notifyNewLead(LEAD)).toBe(2);
     fetchMock.mockClear();
-    expect(await notifyNewLead({ ...LEAD, phone: null, email: 'JAN@acme.cz' })).toBe(0);
+    const repeat = {
+      ...LEAD,
+      email: '  JAN@acme.cz ',
+      phone: '+420 123 456 789',
+      message: `  ${LEAD.message.toUpperCase().replace(/ /g, '  \n ')} `,
+    };
+    expect(await notifyNewLead(repeat)).toBe(0);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('jiný e-mail, ale stejný telefon (jiný zápis) → 0 odeslání', async () => {
-    expect(await notifyNewLead({ ...LEAD, email: 'a@acme.cz', phone: '+420 123 456 789' })).toBe(2);
-    fetchMock.mockClear();
-    expect(await notifyNewLead({ ...LEAD, email: 'b@acme.cz', phone: '+420123456789' })).toBe(0);
-    expect(fetchMock).not.toHaveBeenCalled();
+  it('stejný e-mail i telefon, ale JINÁ zpráva → odešle (druhá zpráva od téhož člověka)', async () => {
+    expect(await notifyNewLead(LEAD)).toBe(2);
+    expect(await notifyNewLead({ ...LEAD, message: 'Úplně jiný dotaz na redesign.' })).toBe(2);
   });
 
-  it('jiný e-mail i telefon → odešle', async () => {
+  it('cizí e-mail/telefon nelze předem „zablokovat“ — jiná zpráva téže identity projde', async () => {
+    // Útočník zná e-mail a telefon oběti, ale ne její zprávu.
+    await notifyNewLead({ ...LEAD, message: 'zprávu útočníka' });
+    fetchMock.mockClear();
+    expect(await notifyNewLead(LEAD)).toBe(2);
+  });
+
+  it('klíč je jediný sha256 pod notify:dedupe:, žádný samostatný klíč pro telefon', async () => {
     await notifyNewLead(LEAD);
-    expect(await notifyNewLead({ ...LEAD, email: 'x@acme.cz', phone: '+420999888777' })).toBe(2);
+    const keys = [...fakeRedis.store.keys()].filter((k) => k.startsWith('notify:dedupe:'));
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toMatch(/^notify:dedupe:[0-9a-f]{64}$/);
+  });
+
+  it('oba kanály selhaly → klíč se uvolní a opakované odeslání projde', async () => {
+    fetchMock.mockImplementation(async () => new Response('', { status: 500 }));
+    expect(await notifyNewLead(LEAD)).toBe(0);
+    expect([...fakeRedis.store.keys()].filter((k) => k.startsWith('notify:dedupe:'))).toHaveLength(0);
+    fetchMock.mockImplementation(async () => new Response('{}', { status: 200 }));
+    expect(await notifyNewLead(LEAD)).toBe(2);
+  });
+
+  it('uvolnění klíče selže (Redis del vyhodí) → žádná výjimka ven', async () => {
+    fetchMock.mockImplementation(async () => new Response('', { status: 500 }));
+    vi.spyOn(fakeRedis, 'del').mockRejectedValue(new Error('del failed'));
+    await expect(notifyNewLead(LEAD)).resolves.toBe(0);
+  });
+
+  it('flood „suppressed“ → lead se neodeslal, klíč se uvolní a po oknu projde', async () => {
+    for (let i = 0; i < 62; i++) await notifyNewLead(leadN(i));
+    fetchMock.mockClear();
+    expect(await notifyNewLead(LEAD)).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date(Date.now() + 3_600_000));
+    expect(await notifyNewLead(LEAD)).toBe(2);
+    vi.useRealTimers();
+  });
+
+  it('flood „cap-reached“ → odešlo se jen varování, klíč se uvolní a lead po oknu projde', async () => {
+    for (let i = 0; i < 60; i++) await notifyNewLead(leadN(i));
+    fetchMock.mockClear();
+    await notifyNewLead(LEAD); // 61. = jen varování o stropu
+    expect(JSON.stringify(bodies()[0])).toContain('Strop notifikací');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date(Date.now() + 3_600_000));
+    fetchMock.mockClear();
+    expect(await notifyNewLead(LEAD)).toBe(2);
+    expect(JSON.stringify(bodies()[0])).toContain('jan@acme.cz');
+    vi.useRealTimers();
   });
 
   it('booking se nededupuje', async () => {
