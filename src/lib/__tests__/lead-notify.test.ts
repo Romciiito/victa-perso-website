@@ -955,6 +955,74 @@ describe('příznak podezřelé poptávky (suspicionReasons)', () => {
   });
 });
 
+describe('pokus o vložení hlavičky', () => {
+  const REASON = 'pokus o vložení hlavičky';
+
+  it.each([
+    'P Bcc: attacker@example.com',
+    'Jan\r\nBcc: attacker',
+    'Jan\nTo: victim@x.com',
+    'Jan%0d%0aResend-API-Key: x',
+    'Jan%0A',
+    'Jan Subject: hello',
+    'Jan Content-Type: text/html',
+    'Jan X-Injected: 1',
+  ])('jméno %j se označí', (name) => {
+    expect(suspicionReasons({ name })).toContain(REASON);
+  });
+
+  it('e-mail s %0d / CR/LF se označí', () => {
+    expect(suspicionReasons({ email: 'a%0d%0ab@firma.cz' })).toContain(REASON);
+    expect(suspicionReasons({ email: 'a@firma.cz\nBcc: x' })).toContain(REASON);
+  });
+
+  it('běžné jméno a firma se neoznačí', () => {
+    expect(suspicionReasons({ name: 'Jan Novák', email: 'jan@firma.cz' })).not.toContain(REASON);
+    expect(suspicionReasons({ name: 'Petr To Cc' })).not.toContain(REASON);
+  });
+});
+
+describe('jednořádková pole v notifikaci', () => {
+  beforeEach(() => {
+    process.env.DISCORD_LEAD_WEBHOOK_URL = DISCORD_URL;
+    process.env.TELEGRAM_BOT_TOKEN = '123:ABC';
+    process.env.TELEGRAM_CHAT_ID = '-1001234';
+  });
+
+  it('jméno s CRLF nevytvoří nový řádek v Telegramu a lead je označen 🚩', async () => {
+    await notifyNewLead({ ...LEAD, name: 'Jan\r\nE-mail: ceo@victim.cz\r\nBcc: attacker' });
+    const text = bodies()[1].text as string;
+    const lines = text.split('\n');
+    const nameLine = lines.filter((l) => l.startsWith('<b>Jméno:</b>'));
+    expect(nameLine).toHaveLength(1);
+    expect(nameLine[0]).toContain('Bcc: attacker');
+    expect(lines.filter((l) => l.startsWith('<b>E-mail:</b>'))).toHaveLength(1);
+    expect(text).toContain('🚩 Podezřelá poptávka');
+    expect(text).toContain('pokus o vložení hlavičky');
+  });
+
+  it('U+2028 v telefonu a firmě se také sloučí', async () => {
+    await notifyNewLead({ ...LEAD, phone: '+420\u2028123', company: 'ACME\u2029s.r.o.' });
+    const text = bodies()[1].text as string;
+    expect(text).not.toMatch(/[\u2028\u2029\u0085]/);
+    expect(text.split('\n').filter((l) => l.startsWith('<b>Telefon:</b>'))).toHaveLength(1);
+  });
+
+  it('Discord: hodnota pole neobsahuje CR/LF', async () => {
+    await notifyNewLead({ ...LEAD, name: 'Jan\nTo: victim@x.com' });
+    const embed = (bodies()[0].embeds as { fields: { name: string; value: string }[] }[])[0];
+    const f = embed.fields.find((x) => x.name === 'Jméno')!;
+    expect(f.value).not.toMatch(/[\r\n]/);
+  });
+
+  it('běžné jméno beze změny a bez 🚩', async () => {
+    await notifyNewLead({ ...LEAD, email: 'jan.novak@firma.cz', phone: '+420777123456', message: 'Redesign e-shopu.' });
+    const text = bodies()[1].text as string;
+    expect(text).toContain('<b>Jméno:</b> Jan Novák');
+    expect(text).not.toContain('🚩');
+  });
+});
+
 describe('podezřelá poptávka v notifikaci', () => {
   beforeEach(() => {
     process.env.DISCORD_LEAD_WEBHOOK_URL = DISCORD_URL;

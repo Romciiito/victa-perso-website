@@ -38,6 +38,19 @@ export function sanitizeFormString(raw: string, maxLen = 2000): string {
 }
 
 /**
+ * Jednořádková varianta `sanitizeFormString` pro pole, která končí v hlavičce
+ * e-mailu (subject) nebo v řádku notifikace (jméno, firma, telefon, IČO).
+ * Každý souvislý úsek CR/LF/TAB a Unicode oddělovačů řádků (U+2028, U+2029,
+ * U+0085) nahradí jednou mezerou, takže hodnota nemůže vložit hlavičku ani
+ * podvrhnout další řádek. Víceřádkové zůstává jen `message`.
+ */
+export function sanitizeSingleLine(raw: string, maxLen = 2000): string {
+  return sanitizeFormString(raw, maxLen)
+    .replace(/\s*[\r\n\t\u2028\u2029\u0085]\s*/g, ' ')
+    .trim();
+}
+
+/**
  * Conservative email pre-check — rejects newlines, null bytes, oversized inputs.
  * Used as a defense-in-depth layer; Zod's `email()` is the canonical validator.
  * Per security-model.md §4.4, rejecting newlines/null prevents email-header injection.

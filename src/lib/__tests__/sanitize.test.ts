@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeFormString, isValidEmail } from '../sanitize';
+import { sanitizeFormString, sanitizeSingleLine, isValidEmail } from '../sanitize';
 
 /**
  * `hasLoneSurrogate` walks the UTF-16 code units of a string and flags any
@@ -72,5 +72,44 @@ describe('isValidEmail', () => {
   it('rejects newline/null-byte injection attempts', () => {
     expect(isValidEmail('jan@example.com\nBcc: evil@example.com')).toBe(false);
     expect(isValidEmail('jan@example.com\x00')).toBe(false);
+  });
+});
+
+describe('sanitizeSingleLine', () => {
+  it('CRLF, LF a CR se sloučí na jednu mezeru', () => {
+    expect(sanitizeSingleLine('Jan\r\nBcc: x', 100)).toBe('Jan Bcc: x');
+    expect(sanitizeSingleLine('Jan\nTo: x', 100)).toBe('Jan To: x');
+    expect(sanitizeSingleLine('Jan\rX', 100)).toBe('Jan X');
+    expect(sanitizeSingleLine('a\r\n\r\n\nb', 100)).toBe('a b');
+  });
+
+  it('tabulátory a U+2028 / U+2029 / U+0085 se sloučí na mezeru', () => {
+    expect(sanitizeSingleLine('a\tb', 100)).toBe('a b');
+    expect(sanitizeSingleLine('a\u2028b\u2029c\u0085d', 100)).toBe('a b c d');
+  });
+
+  it('výsledek nikdy neobsahuje CR/LF ani oddělovače řádků', () => {
+    const out = sanitizeSingleLine('\n\r x \u2028\t y \r\n', 100);
+    expect(out).toBe('x y');
+    expect(out).not.toMatch(/[\r\n\t\u2028\u2029\u0085]/);
+  });
+
+  it('běžné jméno zůstává beze změny', () => {
+    expect(sanitizeSingleLine('Jan Novák', 100)).toBe('Jan Novák');
+  });
+
+  it('stále stripuje HTML jako sanitizeFormString', () => {
+    expect(sanitizeSingleLine('<b>Jan</b>', 100)).toBe('Jan');
+  });
+
+  it('respektuje maxLen a nerozseká emoji', () => {
+    expect(sanitizeSingleLine('abcdefgh', 5)).toBe('abcde');
+    const out = sanitizeSingleLine('abcd😀efgh', 5);
+    expect(out).toBe('abcd😀');
+    expect(hasLoneSurrogate(out)).toBe(false);
+  });
+
+  it('nestringový vstup → prázdný řetězec', () => {
+    expect(sanitizeSingleLine(undefined as unknown as string, 10)).toBe('');
   });
 });

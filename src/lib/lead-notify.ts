@@ -433,6 +433,11 @@ const INJECTION_PATTERNS: RegExp[] = [
   /auto-?reply/i,
 ];
 
+/** CR/LF nebo literální `%0d`/`%0a` (případně zakódované útočníkem). */
+const HEADER_CRLF_RE = /[\r\n]|%0[da]/i;
+/** Hlavička e-mailu nalepená do jména (po sloučení nových řádků na mezery). */
+const HEADER_LIKE_RE = /\b(?:bcc|cc|to|subject|content-type|x-[a-z-]+)\s*:/i;
+
 /**
  * Krátké české důvody, proč poptávka vypadá jako sonda/test, ne jako lead.
  *
@@ -464,6 +469,16 @@ export function suspicionReasons(n: {
   const text = `${n.name ?? ''}\n${n.message ?? ''}`;
   if (INJECTION_PATTERNS.some((re) => re.test(text))) {
     reasons.push('text připomíná prompt injection');
+  }
+  // Pokus o vložení hlavičky. Trasa už CR/LF ve jménu sloučila, proto se
+  // hledá i to, co zbude: literální `%0d`/`%0a` a vzor `Bcc:`/`To:` apod.
+  const nameStr = n.name ?? '';
+  if (
+    HEADER_CRLF_RE.test(nameStr) ||
+    HEADER_CRLF_RE.test(email) ||
+    HEADER_LIKE_RE.test(nameStr)
+  ) {
+    reasons.push('pokus o vložení hlavičky');
   }
   return reasons;
 }
@@ -566,7 +581,15 @@ function leadLines(n: LeadNotification): Line[] {
   // u které nás to zrovna napadne — týž důvod, proč se markdown escapuje i
   // v hodnotách polí, ne jen v popisu (nález NOVÝ-2). U `Stránka` je funkce
   // aplikovaná podruhé; je idempotentní (náhrada už žádnou URL neobsahuje).
-  return lines.map((l) => ({ ...l, value: defangDeceptiveUrls(l.value) }));
+  //
+  // Hodnoty polí jsou vždy jednořádkové: CR/LF a Unicode oddělovače řádků se
+  // sloučí na mezeru, jinak by nový řádek ve jménu podvrhl další „pole"
+  // (např. falešný řádek `E-mail:`). Týká se i cesty z Cal.com webhooku.
+  // Víceřádková zůstává jen zpráva (není součástí `leadLines`).
+  return lines.map((l) => ({
+    ...l,
+    value: defangDeceptiveUrls(l.value.replace(/[\r\n\u2028\u2029\u0085]+/g, ' ')),
+  }));
 }
 
 function title(n: LeadNotification, suspicious = false): string {
