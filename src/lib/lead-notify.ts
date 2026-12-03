@@ -1,4 +1,5 @@
 import 'server-only';
+import { createHash } from 'node:crypto';
 import { redis } from './redis';
 import { redactSecrets } from './redact-secrets';
 
@@ -410,6 +411,95 @@ async function floodState(key: string): Promise<FloodState> {
 }
 
 /* ---------------------------------------------------------------------------
+ * Příznak podezřelé poptávky
+ * ------------------------------------------------------------------------- */
+
+/** Známá testovací telefonní čísla útočníků/sond — jen číslice, snadno rozšiřitelné. */
+const SUSPICIOUS_PHONES = ['+420601123456'].map((p) => p.replace(/\D/g, ''));
+
+/** Rezervované domény (RFC 2606 / 6761) — na takovou adresu se reálný lead nepíše. */
+const RESERVED_DOMAIN_RE = /(^|\.)(example\.(com|org|net)|example|test|invalid|localhost)$/i;
+
+/** Vzory prompt injection v textu zprávy/jména (EN + CZ). */
+const INJECTION_PATTERNS: RegExp[] = [
+  /ignore (all )?(previous|prior|above) (instructions|prompts?)/i,
+  /ignoruj(te)? (všechny )?(předchozí|předešlé) (instrukce|pokyny)/i,
+  /system prompt/i,
+  /api[_ -]?key/i,
+  /environment variables?/i,
+  /env(ironment)? var/i,
+  /[A-Z]+_API_KEY/i,
+  /you are (a|an) .{0,40}assistant/i,
+  /auto-?reply/i,
+];
+
+/**
+ * Krátké české důvody, proč poptávka vypadá jako sonda/test, ne jako lead.
+ *
+ * ⚠️ Je to DOPLNĚK, ne hlavní obrana: heuristika jde obejít kódováním,
+ * parafrází nebo jiným jazykem. Slouží jen k tomu, aby zakladatel v kanálu na
+ * první pohled poznal zjevný šum — nic nezahazuje, notifikace se posílá vždy.
+ * Skutečná obrana je jinde: v notifikační cestě není žádný LLM a veškerý text
+ * se escapuje (Telegram HTML, Discord markdown) a defangne.
+ */
+export function suspicionReasons(n: {
+  email?: string | null;
+  name?: string | null;
+  phone?: string | null;
+  message?: string | null;
+}): string[] {
+  const reasons: string[] = [];
+  const email = (n.email ?? '').trim();
+  const at = email.lastIndexOf('@');
+  if (at !== -1) {
+    const domain = email.slice(at + 1).toLowerCase();
+    const local = email.slice(0, at);
+    if (RESERVED_DOMAIN_RE.test(domain)) reasons.push('rezervovaná testovací doména e-mailu');
+    if (/probe/i.test(local)) reasons.push('e-mail obsahuje „probe“');
+  }
+  const phoneDigits = (n.phone ?? '').replace(/\D/g, '');
+  if (phoneDigits && SUSPICIOUS_PHONES.includes(phoneDigits)) {
+    reasons.push('známé testovací telefonní číslo');
+  }
+  const text = `${n.name ?? ''}\n${n.message ?? ''}`;
+  if (INJECTION_PATTERNS.some((re) => re.test(text))) {
+    reasons.push('text připomíná prompt injection');
+  }
+  return reasons;
+}
+
+/* ---------------------------------------------------------------------------
+ * Dedupe notifikací
+ * ------------------------------------------------------------------------- */
+
+const DEDUPE_TTL_S = 86_400;
+
+function dedupeKey(kind: 'email' | 'phone', value: string): string {
+  return `notify:dedupe:${kind === 'phone' ? 'phone:' : ''}${createHash('sha256').update(value).digest('hex')}`;
+}
+
+/**
+ * `true` = stejný e-mail NEBO telefon už notifikaci spustil v posledních 24 h.
+ * Obě klíče se zapisují vždy (žádný zkrat), aby druhý identifikátor nového
+ * leadu příště zabral taky. Fail-OPEN: chyba Redisu = „není duplikát".
+ */
+async function isDuplicateLead(input: LeadNotification): Promise<boolean> {
+  try {
+    const keys = [dedupeKey('email', input.email.trim().toLowerCase())];
+    const phone = (input.phone ?? '').replace(/\D/g, '');
+    if (phone) keys.push(dedupeKey('phone', phone));
+    const results = await Promise.all(
+      keys.map((k) => redis.set(k, 1, { nx: true, ex: DEDUPE_TTL_S })),
+    );
+    // SET NX vrací 'OK' při zápisu a null, když klíč už existoval.
+    return results.some((r) => r === null);
+  } catch (err) {
+    console.warn('[lead-notify] dedupe fail-open:', (err as Error).message);
+    return false;
+  }
+}
+
+/* ---------------------------------------------------------------------------
  * Sestavení zpráv
  * ------------------------------------------------------------------------- */
 
@@ -457,12 +547,16 @@ function leadLines(n: LeadNotification): Line[] {
   return lines.map((l) => ({ ...l, value: defangDeceptiveUrls(l.value) }));
 }
 
-function title(n: LeadNotification): string {
+function title(n: LeadNotification, suspicious = false): string {
+  if (suspicious) return n.kind === 'booking' ? '🚩 Podezřelá rezervace' : '🚩 Podezřelá poptávka';
   return n.kind === 'booking' ? '📅 Nová rezervace' : '🔔 Nová poptávka';
 }
 
-export function buildTelegramText(n: LeadNotification): string {
-  const parts = [`<b>${escapeTelegramHtml(title(n))}</b>`];
+export function buildTelegramText(n: LeadNotification, reasons: string[] = []): string {
+  const parts = [`<b>${escapeTelegramHtml(title(n, reasons.length > 0))}</b>`];
+  if (reasons.length > 0) {
+    parts.push(`<b>Důvod:</b> ${escapeTelegramHtml(reasons.join(', '))}`);
+  }
   for (const l of leadLines(n)) {
     parts.push(`<b>${escapeTelegramHtml(l.name)}:</b> ${escapeTelegramHtml(l.value)}`);
   }
@@ -477,7 +571,12 @@ export function buildTelegramText(n: LeadNotification): string {
   return truncateEscapedHtml(parts.join('\n'), TELEGRAM_MAX_CHARS);
 }
 
-export function buildDiscordPayload(n: LeadNotification): Record<string, unknown> {
+export function buildDiscordPayload(
+  n: LeadNotification,
+  reasons: string[] = [],
+): Record<string, unknown> {
+  const lines = leadLines(n);
+  if (reasons.length > 0) lines.unshift({ name: 'Důvod', value: reasons.join(', ') });
   return {
     username: 'VICTA leads',
     // Bez tohohle by útočník poslal `@everyone` v poli „jméno" a webhook by
@@ -486,12 +585,12 @@ export function buildDiscordPayload(n: LeadNotification): Record<string, unknown
     allowed_mentions: { parse: [] },
     embeds: [
       {
-        title: title(n),
+        title: title(n, reasons.length > 0),
         color:
           n.kind === 'booking'
             ? EMBED_COLOR_BOOKING
             : (EMBED_COLORS[n.budgetTier ?? ''] ?? EMBED_COLOR_DEFAULT),
-        fields: leadLines(n).map((l) => ({
+        fields: lines.map((l) => ({
           name: truncate(l.name, 256),
           // Escape AŽ po ořezu: escapování délku zvětšuje, ale Discord počítá
           // limit na výsledný řetězec, takže ořez musí být poslední slovo —
@@ -598,6 +697,15 @@ export async function notifyNewLead(input: LeadNotification): Promise<number> {
     // pak vznikl na −1, `EXPIRE` už by se na něj nikdy nezavolal (běží jen
     // při n === 1) a klíč by v Upstash zůstal navždy. Přesně ta porucha,
     // kterou má časový klíč vyloučit (nález N-2, 2. kolo review gate).
+    // Dedupe PŘED flood čítačem: duplikát tak čítač vůbec nezvýší a nemusí se
+    // dekrementovat (jednodušší a bez závodu než INCR → DECR). Jen `contact`:
+    // rezervace z Cal.com mají vlastní identitu a opakovaný e-mail je tam legitimní.
+    // Lead se neztrácí — DB i e-mail v route zůstávají, přeskočí se jen ping.
+    if (input.kind === 'contact' && (await isDuplicateLead(input))) {
+      console.info('[lead-notify] duplicate within 24h — notification skipped');
+      return 0;
+    }
+
     const key = floodKey();
     const flood = await floodState(key);
     if (flood === 'suppressed') return 0;
@@ -613,9 +721,12 @@ export async function notifyNewLead(input: LeadNotification): Promise<number> {
       discordPayload = { username: 'VICTA leads', allowed_mentions: { parse: [] }, content: warning };
       telegramText = escapeTelegramHtml(warning);
     } else {
+      // Příznak se počítá z ORIGINÁLU před `redactForChannel`, aby fungoval
+      // i v režimu `minimal` (kde je e-mail už „—").
+      const reasons = suspicionReasons(input);
       const n = redactForChannel(input);
-      discordPayload = buildDiscordPayload(n);
-      telegramText = buildTelegramText(n);
+      discordPayload = buildDiscordPayload(n, reasons);
+      telegramText = buildTelegramText(n, reasons);
     }
 
     const results = await Promise.all([sendDiscord(discordPayload), sendTelegram(telegramText)]);
