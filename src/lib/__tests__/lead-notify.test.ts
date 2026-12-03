@@ -997,6 +997,9 @@ describe('jednořádková pole v notifikaci', () => {
     expect(nameLine).toHaveLength(1);
     expect(nameLine[0]).toContain('Bcc: attacker');
     expect(lines.filter((l) => l.startsWith('<b>E-mail:</b>'))).toHaveLength(1);
+    // Podvržený řádek by začínal holým textem (escapované HTML `<b>` nikdy
+    // nevyrobí), takže se kontroluje právě tvar bez `<b>`.
+    expect(lines.some((l) => /^(E-mail|Bcc):/.test(l))).toBe(false);
     expect(text).toContain('🚩 Podezřelá poptávka');
     expect(text).toContain('pokus o vložení hlavičky');
   });
