@@ -3,7 +3,7 @@ import { NextResponse, after, type NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { Resend } from 'resend';
 import { contactSchema } from '@/lib/contact-schema';
-import { sanitizeFormString } from '@/lib/sanitize';
+import { sanitizeFormString, sanitizeSingleLine } from '@/lib/sanitize';
 import { verifyTurnstileToken } from '@/lib/turnstile';
 import { checkLimit, hashIp } from '@/lib/rate-limit';
 import { supabaseAdmin } from '@/lib/supabase';
@@ -113,14 +113,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // Sanitize text fields (defense-in-depth — Zod already enforces shape, this strips HTML)
-  const name = sanitizeFormString(data.name, 100);
-  const company = data.company ? sanitizeFormString(data.company, 120) : null;
-  const phone = data.phone ? sanitizeFormString(data.phone, 40) : null;
+  const name = sanitizeSingleLine(data.name, 100);
+  const company = data.company ? sanitizeSingleLine(data.company, 120) : null;
+  const phone = data.phone ? sanitizeSingleLine(data.phone, 40) : null;
   const message = sanitizeFormString(data.message, 2000);
   // Vlna 6 anti-fake-lead signal — only ever set by CompanyAutocomplete's
   // verified-pick path (never user-typed directly), but sanitized anyway
   // per this route's "every string field is sanitized" policy.
-  const companyIco = data.company_ico ? sanitizeFormString(data.company_ico, 20) : null;
+  const companyIco = data.company_ico ? sanitizeSingleLine(data.company_ico, 20) : null;
   const companyCountry = data.company_country ?? null;
 
   // Cross-source CRM root row
@@ -178,7 +178,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         to: [data.email],
         subject:
           data.locale === 'cs' ? 'Vaše zpráva dorazila' : 'We received your message',
-        html: contactConfirmationEmailHtml({ locale: data.locale, name, message }),
+        html: contactConfirmationEmailHtml({ locale: data.locale }),
       });
     } catch (err) {
       console.warn('[contact] visitor confirmation email error:', (err as Error).message);
